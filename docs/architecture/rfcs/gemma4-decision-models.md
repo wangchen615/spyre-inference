@@ -149,9 +149,9 @@ The Gemma 4 26B-A4B base is a first-class model in spyre-inference today:
 
 | # | Gap | Detail | Effort |
 |---|---|---|---|
-| G1 | **Decision model class** | A pooling model over the Gemma 4 text backbone. It loads `readout.safetensors` (`[255, 2816]`), takes the last-token hidden state of each question, and computes `softmax(tanh(z / 30) · 30 / 1.502)` over the question's own codes, in fp32, where `z = h · Rᵀ`. This replaces the 262K-row LM head with 255 rows. | Medium |
-| G2 | **Prefix-bidirectional mask** | Encoder attention supports key-pad and causal masks. A per-request block mask (§2.3) is needed: the state block bidirectional, each question block sees the state plus itself, questions never see each other. On every layer, at full width. | Medium |
-| G3 | **Sliding window off** | The config says `sliding_attention` for 25 of 30 layers, but the decider runs them full-width. Override `layer_types` to all-full at load, keeping each layer's own head dim, KV heads and RoPE. | Low |
+| G1 | **Readout head** | Take the last-token hidden state of each question, compute `z = h · Rᵀ` with `R` from `readout.safetensors` (`[255, 2816]`), then `softmax(tanh(z / 30) · 30 / 1.502)` in fp32 over the question's own codes. `R` is **not** the LM-head rows: only 80 of 255 rows match the tied embedding exactly (cosine 0.991–1.0), so the readout must be loaded. Possibly no code change: convert the checkpoint to a sequence-classification head (`score.weight = R`, 255 labels) for vLLM's `--convert classify` with last-token pooling, and apply the soft-cap, temperature and per-question softmax in the client. To verify on Gemma 4. | Low (checkpoint conversion) to medium (pooler) |
+| G2 | **Prefix-bidirectional mask** | **The one real code change.** vLLM's switch for bidirectional pooling (`is_causal=False` → `encoder_only`) gives *full* bidirectional attention, where the state would see the question, so it doesn't match the model. spyre-inference's encoder attention has key-pad and causal masks only. It needs the prefix-bidir block mask (§2.3): the state block attends to the state, each question block to the state and itself, questions never to each other. On every layer, at full width. | Medium (spyre-inference) |
+| G3 | **Sliding window off** | 25 of 30 layers are `sliding_attention` (window 1024), but the decider runs them full-width. Override `sliding_window` to at least `max_model_len` through `hf_overrides`. Don't change `layer_types`: sliding and full layers have different head dims, KV heads, RoPE and K = V, so retyping them would mismatch the weights. Config only; check that the encoder path honors it. | Low (config) |
 | G4 | **Multi-question packing** | One request becomes one sequence `[state, q₁…qₙ]` under the G2 mask, with one readout per question at its last token. The pooler gathers N rows per request instead of one. | Medium |
 | G5 | **Long sequences on the pooling path** | Pooling bodies cap at 2048 rows today. Decider requests reach 32K tokens. Needs larger declared rectangles, and bidirectional attention over long sequences (flash-style tiling, not a dense `[L, L]` mask). | Medium to high |
 | G6 | **MoE in prefill-only mode** | Already exercised by prefill. To confirm: EP/TP dispatch behaves at large token counts with no decode step. | Low (characterization) |
@@ -159,8 +159,12 @@ The Gemma 4 26B-A4B base is a first-class model in spyre-inference today:
 | G8 | **API** | A `/v1/systemone`-compatible endpoint on top of vLLM pooling, or a thin adapter. | Low |
 | G9 | **dtype** | The checkpoint is bf16; the platform forces fp16. Gemma's soft-caps and large activations make fp16 a known risk. Gate on agreement with `golden_vectors.jsonl`. | Validation |
 
-No new device kernels are expected: G2 and G5 extend existing attention paths, and nothing needs
-GDN or a scan.
+**What changes where.**
+
+| Repo | Change needed? |
+|---|---|
+| torch-spyre | **None expected.** No new kernels: G2 and G5 extend existing attention paths, and nothing needs GDN or a scan. M0 may still expose op gaps in Transformers' Gemma 4 code on the device, which would be fixed there. |
+| spyre-inference | **One real feature: the prefix-bidirectional mask (G2).** G3 is config. G1 may be a checkpoint conversion. G4, G5 and G8 are serving work for multi-question requests, long context and the API. |
 
 ### 4.3 Serving design
 
@@ -209,19 +213,18 @@ request (state and questions), the exact `state_ids` and `question_ids` token ID
 reference probability per answer code. Feeding the IDs directly skips the prompt template, so a
 Spyre run can be checked against the reference without the `strands-decider` package in the loop.
 
-**Two paths to "running on Spyre".** They aren't alternatives: M1a is the quick proof, M1b is the
-serving path.
+**Two ways onto Spyre, in order.** M0 is the quick proof with no changes to spyre-inference or
+torch-spyre; M1 is the serving path.
 
 | Path | How | Pros | Cons |
 |---|---|---|---|
-| **M1a: reference runtime on torch-spyre** | `strands-decider` loads the model through Transformers (`backends/transformers.py`). Load on `device="spyre"`, `dtype="float16"` (its device table has no `spyre` entry, so dtype must be explicit), and compile the decoder with `torch.compile(backend="inductor")`. | No vLLM work; same code as the reference | HF Gemma 4 MoE through torch-spyre is untested; eager ops may fall back to CPU; not a serving path |
-| **M1b: spyre-inference model class** | G1 (readout pooler) + G3 (no sliding window) + G2/G4 (prefix-bidir in encoder attention), on the existing Gemma 4 26B-A4B support | Reuses everything spyre-inference already has for Gemma 4: MoE, TP, K = V layers, compile | Needs the gaps in §4.2 |
+| **M0: reference runtime on torch-spyre** | `strands-decider` loads the model through Transformers (`backends/transformers.py`). Load on `device="spyre"`, `dtype="float16"` (its device table has no `spyre` entry, so dtype must be explicit), and compile the decoder with `torch.compile(backend="inductor")`. | No changes to spyre-inference or torch-spyre; same code as the reference | HF Gemma 4 MoE through torch-spyre is untested; ops may fall back to CPU; not a serving path |
+| **M1: spyre-inference** | The existing Gemma 4 26B-A4B support, plus the gaps in §4.2 | Reuses MoE, TP, K = V layers and compile from the Gemma 26B work | Needs the prefix-bidirectional mask (G2) |
 
 | Milestone | Scope | Exit criterion | Roadmap tie-in |
 |---|---|---|---|
-| M0 | Run `strands-decider` on CPU or GPU and reproduce `golden_vectors.jsonl`. Build a harness that takes `state_ids`/`question_ids` and compares per-code probabilities | All 490 records reproduced off-Spyre; tolerance set from bf16 vs fp32 spread | — |
-| **M1a** | **Strands Decider on a Spyre card via the reference runtime on torch-spyre**, single question, text only, TP1 if it fits. 26B-A4B in fp16 is about 50 GB, so it fits one 96 GB Spyre 1.5 card; otherwise use E4B first | Golden vectors: same top answer on ≥ 99% of questions, probability gap within the M0 tolerance; no `FallbackWarning` in the decoder | Exercises torch-spyre on the roadmap's Gemma 26B |
-| **M1b** | **Strands Decider on Spyre through spyre-inference** (G1–G4), one pass per request (Phase A) | Same criteria as M1a, and identical to M1a's outputs within fp16 rounding | Reuses Gemma 26B serving |
+| **M0** | **Strands Decider 26B-A4B v2 on a Spyre card**, through the reference runtime on torch-spyre. Single question, text only, TP1: 26B-A4B in fp16 is about 50 GB, so it fits one 96 GB Spyre 1.5 card; E4B first if it doesn't run. A harness feeds the golden records' `state_ids`/`question_ids` and compares per-code probabilities. (Running the same harness once on CPU is only a check that the harness itself is right, not a milestone.) | All 490 golden records: same top answer on ≥ 99% of questions, per-code probability gap within a tolerance set from the published bf16 vectors; no `FallbackWarning` in the decoder | Exercises torch-spyre on the roadmap's Gemma 26B |
+| **M1** | **Strands Decider on Spyre through spyre-inference** (G1–G4), one pass per request (Phase A) | Same criteria as M0, and equal to M0's outputs within fp16 rounding | Reuses Gemma 26B serving |
 | M2 | Multi-question batches over one state, G5 long context, G8 API | Multi-question answers equal single-question answers; 32K context runs | — |
 | M3 | Performance characterization: 1/8/30 questions × 200/1K/3K/32K tokens; TP/EP sweeps | Latency/throughput report vs the H100 reference (86 / 220 ms) | **Second Gemma 26B benchmark** (prefill-heavy, low latency) |
 | M4 | Phase B: persistent state through the KV connector | Speedup on agent-loop traces; recompute-vs-load crossover measured | KV cache offloading deliverable |
@@ -246,7 +249,8 @@ The work boundary: core deliverables stay on the roadmap; this adds research on 
   own codes (`core/readout.py`).
 - **Q2b. Does the reference runtime run on torch-spyre?** Its HF Gemma 4 path uses `index_put`-style
   writes into an output buffer (`out[:, :s] = ...`) and per-question Python loops, which may not
-  compile cleanly. M1a finds out; if it doesn't, M1b is the path to Spyre.
+  compile cleanly. M0 finds out; if it doesn't, M1 is the path to Spyre. Any torch-spyre op gap M0
+  hits is the only torch-spyre change this proposal expects.
 - **Q3. Growing state:** can a state that grew by appended tokens reuse the cached KV of its old
   part? With a bidirectional state block it isn't exact. Measure how much accuracy drops.
 - **Q4. Which checkpoint is the roadmap's "Gemma 26B"?** This proposal assumes Gemma 4 26B-A4B.
