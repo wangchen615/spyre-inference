@@ -1,11 +1,11 @@
-# RFC: Serving vLLM-SR decision models on Spyre as a parallel-prefill engine
+# RFC: Serving vLLM-SR decision models on Spyre
 
 | Field | Value |
 |---|---|
 | Status | Draft (feasibility assessment) |
 | Authors | Chen Wang ([@wangchen615](https://github.com/wangchen615)) |
 | Created | 2026-12-02 |
-| Related | [Upstream KV Connector port](upstream-connector-port.md); `kvc-offload-m4` branch; [vLLM-SR System One](https://app.vllm-sr.ai/) |
+| Related | [vLLM-SR System One](https://app.vllm-sr.ai/) |
 
 ## 1. Summary
 
@@ -24,13 +24,10 @@ Conclusions:
    ships Qwen3.5, but its GDN layer dispatches to Triton/FLA kernels on any platform that isn't
    CPU, XPU or ROCm, and Spyre registers as `OOT`. spyre-inference needs its own GDN implementation.
    The chunked form is mostly matmuls, so it maps onto Spyre reasonably well.
-3. **As shipped, d3 runs its full-attention layers non-causally** (`attention_mode:
-   noncausal_full_attention`). State tokens attend to question tokens, so the state's KV and hidden
-   states depend on the question. **Prefix/KV reuse across questions isn't exact for d3 today.**
-   Only the first three GDN layers before the first full-attention layer are reusable. The right
-   engine for d3 as shipped is a **batched, stateless encoder engine**, which spyre-inference's
-   pooling path already resembles. KV reuse becomes worthwhile only if vllm-sr adopts a
-   reuse-friendly attention mask (§6).
+3. **The engine is a batched, stateless encoder.** d3 runs its full-attention layers non-causally
+   (`attention_mode: noncausal_full_attention`) and keeps no KV cache. Every question row is one
+   bidirectional forward pass, which matches spyre-inference's pooling path. **Scope: serve the
+   models exactly as shipped.** Prefix/KV reuse is out of scope (§6).
 
 ## 2. The models
 
@@ -129,7 +126,6 @@ Derived sizes (fp16 weights and KV):
 | G9 | Pooling-path shape limits | The default pooling body is capped at 2048 rows (`POOLING_FAST_BODY_ROWS`). d3 requests reach 8 × 3K = 24K tokens per pass, and 32K-token prompts are benchmarked. Larger declared rectangles are needed, plus GDN length buckets. | Medium |
 | G10 | Vision tower (Qwen3.5-VL style, 27 layers) | Not implemented. Follow the `SpyreVisionEncoderMixin` pattern. | Medium |
 | G11 | vela3 gated per-question LoRA and span head | LoRA raises `NotImplementedError` (`v1/worker/spyre/load.py`). Gating by token span isn't standard vLLM LoRA. | High |
-| G12 | Prefix caching (only if §6 happens) | Force-disabled on pooling. Copy-on-write block copies are unsupported (#1240). Mamba "align"-mode kernels are listed in `UNSUPPORTED_KERNELS`. | Medium to high |
 
 ## 5. Why this workload suits Spyre: parallel prefill, not sequential decode
 
@@ -157,76 +153,39 @@ token of every question is available up front.
 The only sequential element left is the GDN chunk recurrence. Choosing the chunk size per Spyre's
 compute and bandwidth balance is the main kernel-design lever.
 
-## 6. KV/prefix reuse: what d3's non-causal attention changes
+## 6. Out of scope: prefix/KV reuse
 
-**As shipped, reuse isn't exact.** In d3's full-attention layers, every token sees every other
-token, including the question that comes after the state. The state's keys and values at the
-first full-attention layer (layer 3) therefore depend on the question, and so does everything
-after it. Only layers 0–2 (GDN, causal) produce question-independent state for a shared prefix,
-about 9% of the compute. A conventional prefix cache would give *wrong* answers on layers 3 and up.
+The goal is to serve the models exactly as shipped, so this RFC adds no prefix caching. That's also
+what correctness requires: with non-causal full attention, the state's KV from layer 3 onward
+depends on the question that follows it, so reusing it across questions would silently change the
+answers. Serving with the shipped mask and no cache keeps the outputs identical to the reference
+runtime.
 
-**What reuse would buy if the mask allowed it.** Take a reuse-friendly mask: a prefix-LM in which
-state tokens attend bidirectionally within the state, while question tokens attend to the state
-and to earlier question tokens. With that mask, the state's KV and GDN state no longer depend on
-the question:
+## 7. Engine design: stateless parallel prefill
 
-| Item | 9B, 3K-token state |
-|---|---|
-| Cached prefix size | 3K × 32 KB KV + 48 MB GDN state + ~1 MB conv ≈ **145 MB** |
-| Cost to recompute the prefix | ~3K × 16 GFLOP ≈ 48 TFLOP ≈ **0.25 s** at 50% of peak |
-| Cost to load the prefix from host memory (~25 GB/s) | ≈ **6 ms** |
-| N questions | 1 state prefill + N short suffixes instead of N full prefills (≈ N× fewer FLOPs) |
-
-On a compute-rich, bandwidth-poor chip, loading still beats recomputing by roughly 40×, even from
-host memory. The bandwidth concern is about the *decode* weight stream, not prefix loads. Caveat:
-the 48 MB fixed GDN state per prefix dominates short prefixes. Below roughly 1K tokens, recomputing
-is competitive.
-
-The mask is a model-training decision for the vllm-sr team. It needs an accuracy check against the
-current non-causal checkpoints. Until then:
-
-- **d3 as shipped:** a stateless batched encoder engine (Plan A below).
-- **d3 with a prefix-LM mask:** a prefill-only engine plus a KV/GDN-state cache (Plan B), reusing
-  the `kvc-offload-m4` host tier.
-
-## 7. Proposed engine shapes
-
-**Plan A: stateless parallel-prefill engine (d3 as shipped)**
-
-1. Run on the pooling runner. No KV cache, no sampler, no decode buckets.
-2. Expand each request into its N question rows and pack rows into declared rectangles. Pad on the
-   right with a key mask; the reference runtime left-pads, but with a mask the result is the same.
-3. Full-attention layers use the encoder-attention path (bidirectional). GDN layers run a Spyre
-   chunked delta rule (G1–G3) with zero initial state.
-4. Gather the last token per row, apply the readout, take the FP32 softmax over the valid codes,
-   and return probabilities.
-
-**Plan B: prefill-only with prefix reuse (needs a reuse-friendly mask)**
-
-1. Prefill the state once. Cache full-attention KV pages plus GDN recurrent and conv state at the
-   state boundary.
-2. Fan out all questions as short suffixes against the cached state, batched together.
-3. Tier the cache from HBM to host memory, and later Hillock memory, through the KV connector work.
-4. Snapshot GDN state at block boundaries, which means implementing the "align"-mode Mamba
-   prefix-cache kernels or an equivalent (G12).
+1. **Runner:** the pooling runner. No KV cache, no sampler, no decode buckets.
+2. **Batching:** expand each request into its N question rows and pack rows into declared
+   rectangles. Pad on the right with a key mask; the reference runtime left-pads, but with a mask
+   the result is the same.
+3. **Layers:** full-attention layers use the encoder-attention path (bidirectional). GDN layers run
+   a Spyre chunked delta rule (G1–G3) with zero initial state.
+4. **Output:** gather the last token per row, apply the readout, take the FP32 softmax over the
+   valid codes, and return probabilities in the `/v1/systemone` answer format.
 
 ## 8. Suggested milestones
 
 | Milestone | Scope | Exit criterion |
 |---|---|---|
 | P0 | Spyre GDN `PluggableLayer`: chunked delta rule with matmul-only triangular inverse, conv1d, gates. Start eager with fp32 state. | Layer-level parity vs vLLM's CPU GDN path on random inputs at 1K–8K tokens |
-| P1 | Qwen3.5-9B text backbone compiled per block on Spyre (causal, generate runner) | Prefill logits match CPU within fp16 tolerance; no `FallbackWarning` |
+| P1 | Qwen3.5-9B text backbone compiled per block on Spyre | Hidden states match CPU within fp16 tolerance; no `FallbackWarning` |
 | P2 | d3 model class on the pooling runner: non-causal full attention, readout, larger rectangles | Decision agreement with the reference runtime (`d3_runtime.py`) on a held-out set |
 | P3 | Performance: chunk-size sweep (64/128/256), FP8 linears, TP | Throughput and p99 at 200/1K/3K tokens vs the published MI325X numbers |
-| P4 | Plan B if vllm-sr adopts a prefix-LM mask: prefix caching plus host tier | Speedup on many-questions-per-state and agent-loop traces |
-| P5 | Vision tower, vela3 (span head, gated LoRA), 27B variants | Feature parity with `/v1/systemone` |
+| P4 | Vision tower, vela3 (span head, gated LoRA), 27B variants | Feature parity with `/v1/systemone` |
 
 ## 9. Open questions
 
-- Will the vllm-sr team consider a prefix-LM mask (state bidirectional within itself, questions
-  attending to the state) so that a state can be shared exactly across questions? What does it
-  cost in accuracy?
-- Is fp16 accurate enough for the backbone, and can the GDN state stay in fp32 on Spyre?
+- Is fp16 accurate enough for the backbone, or do these models need a bf16 exception to the
+  platform's fp16 override? Can the GDN state stay in fp32 on Spyre?
 - What GDN chunk size is best on Spyre, given compute is plentiful and serial steps are expensive?
 - Does torch-spyre have delta-rule, linear-attention or scan work in progress (#3388)? Ask in
   `#sig-spyre` before sizing P0.
